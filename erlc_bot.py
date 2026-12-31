@@ -4,12 +4,14 @@ import aiohttp, discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+import dashboard, settings
 
 load_dotenv()
 TOKEN = os.environ["DISCORD_TOKEN"]
 ERLC_KEY = os.getenv("ERLC_SERVER_KEY")
 ERLC_API = "https://api.erlc.gg/v2/server"
-DATA_FILE = "data.json"
+# On Railway, a volume keeps settings across deploys.
+DATA_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "data.json")
 NO_PING = discord.AllowedMentions.none()
 
 try:
@@ -25,6 +27,12 @@ def save():
 
 def cfg(key):
     return DATA["config"].get(key)
+
+def txt(key, **values):
+    value = DATA.get("text", {}).get(key) or settings.TEXTS[key][2]
+    for name, replacement in values.items():
+        value = value.replace("{" + name + "}", str(replacement))
+    return value
 
 def is_staff(m: discord.Member):
     return m.guild_permissions.administrator or any(r.id == cfg("staff_role") for r in m.roles)
@@ -43,8 +51,10 @@ admin_only = check(lambda m: m.guild_permissions.administrator)
 def outranks(actor: discord.Member, target: discord.Member):
     return actor.id == actor.guild.owner_id or (target.id != actor.guild.owner_id and actor.top_role > target.top_role)
 
-def embed(title, text="", color=0x2B6CB0):
-    return discord.Embed(title=title, description=text, color=color, timestamp=discord.utils.utcnow())
+def embed(title, body="", color=None):
+    if color is None:
+        color = int(DATA.get("color", settings.COLOR)[1:], 16)
+    return discord.Embed(title=title, description=body, color=color, timestamp=discord.utils.utcnow())
 
 async def post(guild, key, **kwargs):
     ch = guild.get_channel(cfg(key) or 0)
@@ -77,6 +87,7 @@ class CloseView(discord.ui.View):
 class TicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        self.children[0].label = txt("ticket_button")
 
     @discord.ui.button(label="Open ticket", emoji="🎫", custom_id="ticket:open")
     async def open(self, i: discord.Interaction, _):
@@ -93,16 +104,17 @@ class TicketView(discord.ui.View):
         ch = await g.create_text_channel(f"ticket-{i.user.name}", overwrites=ow,
                                          category=g.get_channel(cfg("ticket_category") or 0),
                                          topic=str(i.user.id))
-        await ch.send(f"{i.user.mention} describe your problem and staff will help you.", view=CloseView())
+        await ch.send(txt("ticket_open", member=i.user.mention), view=CloseView())
         await i.followup.send(f"Your ticket: {ch.mention}", ephemeral=True)
 
 # ---------- Applications ----------
-class ApplyModal(discord.ui.Modal, title="Staff Application"):
-    age = discord.ui.TextInput(label="How old are you?", max_length=20)
-    roblox = discord.ui.TextInput(label="Roblox username", max_length=40)
-    exp = discord.ui.TextInput(label="Your experience", style=discord.TextStyle.paragraph, max_length=900)
-    why = discord.ui.TextInput(label="Why do you want to be staff?", style=discord.TextStyle.paragraph, max_length=900)
-    case = discord.ui.TextInput(label="A player is RDMing. What do you do?", style=discord.TextStyle.paragraph, max_length=900)
+class ApplyModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title=txt("apply_form"))
+        for q in DATA.get("questions") or settings.QUESTIONS:
+            self.add_item(discord.ui.TextInput(
+                label=q["label"], max_length=900 if q["long"] else 100,
+                style=discord.TextStyle.paragraph if q["long"] else discord.TextStyle.short))
 
     async def on_submit(self, i: discord.Interaction):
         e = embed("New application", f"From {i.user.mention}")
@@ -145,12 +157,31 @@ class ReviewView(discord.ui.View):
 class ApplyView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        self.children[0].label = txt("apply_button")
 
     @discord.ui.button(label="Apply", emoji="📝", style=discord.ButtonStyle.primary, custom_id="app:open")
     async def apply(self, i: discord.Interaction, _):
         await i.response.send_modal(ApplyModal())
 
+# ---------- Panels ----------
+async def send_panel(channel, kind):
+    if kind == "ticket":
+        await channel.send(embed=embed(txt("ticket_title"), txt("ticket_text")), view=TicketView())
+    else:
+        await channel.send(embed=embed(txt("apply_title"), txt("apply_text")), view=ApplyView())
+
+async def apply_status():
+    status = DATA.get("status")
+    await bot.change_presence(activity=discord.CustomActivity(name=status) if status else None)
+
 # ---------- Bot ----------
+def is_disabled(i):
+    return (i.data or {}).get("name") in DATA.get("disabled", [])
+
+class Tree(app_commands.CommandTree):
+    async def interaction_check(self, i: discord.Interaction):
+        return not is_disabled(i)
+
 class Bot(commands.Bot):
     async def setup_hook(self):
         for view in (TicketView(), CloseView(), ApplyView(), ReviewView()):
@@ -158,6 +189,13 @@ class Bot(commands.Bot):
         # Commands are registered per server so changes show at once; drop global copies to avoid duplicates.
         await self.http.bulk_upsert_global_commands(self.application_id, [])
         self.synced = False
+        password = os.getenv("DASHBOARD_PASSWORD")
+        if password:
+            port = int(os.getenv("PORT", "8080"))
+            await dashboard.start(dashboard.create_app(self, DATA, save, send_panel, apply_status, password), port)
+            print(f"Dashboard listening on port {port}")
+        else:
+            print("Dashboard is off: set DASHBOARD_PASSWORD to turn it on.")
 
     async def sync_guild(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -168,6 +206,7 @@ class Bot(commands.Bot):
             for guild in self.guilds:
                 await self.sync_guild(guild)
             self.synced = True
+        await apply_status()
 
     async def on_guild_join(self, guild):
         await self.sync_guild(guild)
@@ -175,7 +214,7 @@ class Bot(commands.Bot):
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True  # for ticket logs
-bot = Bot(command_prefix="!", intents=intents)
+bot = Bot(command_prefix="!", intents=intents, tree_cls=Tree)
 tree = bot.tree
 
 @bot.event
@@ -183,7 +222,8 @@ async def on_member_join(member: discord.Member):
     role = member.guild.get_role(cfg("join_role") or 0)
     if role:
         await member.add_roles(role, reason="Join role")
-    e = embed("Welcome! 👋", f"Welcome {member.mention} to **{member.guild.name}**!\nYou are member #{member.guild.member_count}.")
+    values = dict(member=member.mention, server=member.guild.name, count=member.guild.member_count)
+    e = embed(txt("welcome_title", **values), txt("welcome_text", **values))
     e.set_thumbnail(url=member.display_avatar.url)
     await post(member.guild, "welcome_channel", content=member.mention, embed=e)
 
@@ -209,9 +249,9 @@ async def say(i: discord.Interaction, message: str):
 
 @tree.command(name="embed", description="Send an embed")
 @staff_only
-async def embed_cmd(i: discord.Interaction, title: app_commands.Range[str, 1, 256], text: str, color: str = "2B6CB0"):
+async def embed_cmd(i: discord.Interaction, title: app_commands.Range[str, 1, 256], text: str, color: str = ""):
     try:
-        accent = discord.Color.from_str("#" + color.lstrip("#"))
+        accent = discord.Color.from_str("#" + color.lstrip("#")) if color else None
     except ValueError:
         return await reply(i, "The color must be hex, e.g. FF0000.")
     await i.channel.send(embed=embed(title, text.replace("\\n", "\n"), accent))
@@ -301,13 +341,13 @@ async def clear(i: discord.Interaction, amount: app_commands.Range[int, 1, 100])
 @tree.command(name="ticket-panel", description="Send the ticket panel")
 @admin_only
 async def ticket_panel(i: discord.Interaction):
-    await i.channel.send(embed=embed("Support", "Press the button to open a ticket."), view=TicketView())
+    await send_panel(i.channel, "ticket")
     await reply(i, "Sent.")
 
 @tree.command(name="application-panel", description="Send the application panel")
 @admin_only
 async def apply_panel(i: discord.Interaction):
-    await i.channel.send(embed=embed("Become staff", "Press the button to apply."), view=ApplyView())
+    await send_panel(i.channel, "apply")
     await reply(i, "Sent.")
 
 # ---------- Roles ----------
@@ -403,13 +443,10 @@ tree.add_command(role_group)
 @app_commands.choices(status=[app_commands.Choice(name=n, value=n) for n in ("poll", "start", "end")])
 @staff_only
 async def session(i: discord.Interaction, status: str):
-    titles = {"poll": ("🗳️ Session poll", "React with ✅ if you want to join."),
-              "start": ("🟢 The session has started", "Join the server now!"),
-              "end": ("🔴 The session has ended", "Thanks for today!")}
     ch = i.guild.get_channel(cfg("session_channel") or 0)
     if not ch:
         return await reply(i, "Run /setup first.")
-    msg = await ch.send(embed=embed(*titles[status]))
+    msg = await ch.send(embed=embed(txt(f"{status}_title"), txt(f"{status}_text")))
     if status == "poll":
         await msg.add_reaction("✅")
     await reply(i, "Sent.")
@@ -465,14 +502,16 @@ async def erlc_command(i: discord.Interaction, command: str):
 
 @tree.error
 async def on_error(i: discord.Interaction, error):
-    if isinstance(error, app_commands.CheckFailure):
-        text = "You don't have access to that command."
+    if is_disabled(i):
+        message = "That command is turned off."
+    elif isinstance(error, app_commands.CheckFailure):
+        message = "You don't have access to that command."
     else:
         print(repr(error))
-        text = "Something went wrong. Check the bot's permissions and the console."
+        message = "Something went wrong. Check the bot's permissions and the console."
     if i.response.is_done():
-        await i.followup.send(text, ephemeral=True)
+        await i.followup.send(message, ephemeral=True)
     else:
-        await reply(i, text)
+        await reply(i, message)
 
 bot.run(TOKEN)
