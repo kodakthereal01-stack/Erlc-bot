@@ -1,1 +1,1 @@
-worker: python erlc_bot.py
+web: python erlc_bot.py

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bot dashboard</title>
+<style>
+:root{--bg:#0f1117;--card:#171a23;--line:#262a36;--text:#e6e8ee;--dim:#9096a8;--accent:#5865f2}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif;display:flex;min-height:100vh}
+nav{width:220px;flex:none;border-right:1px solid var(--line);padding:22px 14px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:4px}
+nav h1{font-size:16px;margin:0 10px}
+nav small{color:var(--dim);margin:0 10px 18px}
+nav button{all:unset;cursor:pointer;padding:9px 10px;border-radius:8px;color:var(--dim)}
+nav button:hover,nav button.on{background:var(--card);color:var(--text)}
+nav button:focus-visible{outline:2px solid var(--accent)}
+nav .out{margin-top:auto}
+main{flex:1;min-width:0;padding:28px 28px 100px;max-width:860px}
+h2{margin:0 0 18px;font-size:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+.card h3{margin:0 0 12px;font-size:15px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+label{display:block;color:var(--dim);font-size:13px;margin-bottom:5px}
+.field{margin-bottom:12px}
+input[type=text],textarea,select{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:inherit}
+textarea{resize:vertical;min-height:78px}
+input[type=color]{width:56px;height:38px;border:0;background:none;padding:0}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.plain{background:var(--line)}
+.row{display:flex;gap:10px;align-items:center}
+.row>.grow{flex:1;min-width:0}
+.line{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--line)}
+.line:first-of-type{border-top:0}
+.dim{color:var(--dim);font-size:13px}
+.line>div{min-width:0;overflow-wrap:anywhere}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);flex:none}
+footer{position:fixed;bottom:18px;right:18px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px 10px 18px;display:flex;gap:14px;align-items:center;max-width:calc(100vw - 36px)}
+@media(max-width:700px){
+ body{display:block}
+ nav{width:auto;height:auto;position:static;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line);padding:14px}
+ nav h1,nav small{width:100%;margin-bottom:0}
+ nav .out{margin-top:0}
+ main{padding:18px 14px 100px}
+}
+</style>
+<nav id="nav"></nav>
+<main id="main">Loading…</main>
+<footer><span id="note" class="dim" role="status">All changes saved</span><button class="btn" id="save" disabled>Save changes</button></footer>
+<script>
+const $ = id => document.getElementById(id);
+const PAGES = ["Server setup", "Messages", "Applications", "Commands", "Appearance", "Staff"];
+let data, dirty = false, page = location.hash ? decodeURIComponent(location.hash.slice(1)) : PAGES[0];
+
+// Builds elements with text nodes only, so server names and reasons are never read as HTML.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.flat(Infinity));
+  return node;
+}
+const card = (title, ...body) => el("section", {className: "card"}, title ? el("h3", {textContent: title}) : [], body);
+const field = (label, control) => el("div", {className: "field"}, el("label", {textContent: label}, control));
+const note = message => $("note").textContent = message;
+function changed() { dirty = true; $("save").disabled = false; note("Unsaved changes"); }
+
+function input(value, set, props = {}, tag = "input") {
+  const node = el(tag, tag === "input" ? {type: "text", ...props} : props);
+  node.value = value;
+  node.oninput = () => { set(node.value); changed(); };
+  return node;
+}
+function select(options, value, placeholder) {
+  const node = el("select", {}, el("option", {value: "", textContent: placeholder}),
+    options.map(o => el("option", {value: o.id, textContent: o.name})));
+  node.value = value;
+  return node;
+}
+
+async function api(path, body) {
+  const response = await fetch(path, body && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (response.status === 401) { location.href = "/login"; }
+  const result = await response.json().catch(() => ({error: "The dashboard can't reach the bot."}));
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+
+const views = {
+  "Server setup": () => card("Roles and channels", el("div", {className: "grid"}, data.server.map(item => {
+    const node = select(item.options, item.value, "Not set");
+    node.onchange = () => { item.value = node.value; changed(); };
+    return field(item.label, node);
+  }))),
+
+  "Messages": () => {
+    const groups = [...new Set(data.texts.map(t => t.group))];
+    return [
+      el("p", {className: "dim", textContent: "In the welcome message, {member}, {server} and {count} are filled in. In the ticket message, {member} is."}),
+      groups.map(group => card(group,
+        data.texts.filter(t => t.group === group).map(t => field(t.label,
+          input(t.value, v => t.value = v, {maxLength: t.max, placeholder: t.default}, t.max > 300 ? "textarea" : "input"))),
+        group === "Ticket panel" ? sender("ticket") : group === "Application panel" ? sender("apply") : []))];
+  },
+
+  "Applications": () => card("Application form questions (up to 5)",
+    data.questions.map((q, index) => {
+      const long = el("input", {type: "checkbox", checked: q.long});
+      long.onchange = () => { q.long = long.checked; changed(); };
+      return el("div", {className: "line"},
+        el("div", {className: "grow", style: "flex:1"}, input(q.label, v => q.label = v, {maxLength: 45, ariaLabel: "Question " + (index + 1)})),
+        el("label", {className: "row", style: "margin:0"}, long, "Long answer"),
+        el("button", {className: "btn plain", textContent: "Remove", disabled: data.questions.length === 1,
+          onclick: () => { data.questions.splice(index, 1); changed(); render(); }}));
+    }),
+    el("button", {className: "btn plain", textContent: "Add question", disabled: data.questions.length >= 5,
+      onclick: () => { data.questions.push({label: "", long: true}); changed(); render(); }})),
+
+  "Commands": () => card("Turn commands on or off", data.commands.map(command => {
+    const box = el("input", {type: "checkbox", checked: !data.disabled.includes(command.name), ariaLabel: command.name});
+    box.onchange = () => {
+      data.disabled = data.disabled.filter(n => n !== command.name);
+      if (!box.checked) data.disabled.push(command.name);
+      changed();
+    };
+    return el("label", {className: "line", style: "margin:0"},
+      el("div", {}, el("div", {textContent: "/" + command.name, style: "color:var(--text);font-size:15px"}),
+        el("div", {textContent: command.description})), box);
+  })),
+
+  "Appearance": () => card("Bot appearance",
+    field("Embed color", input(data.color, v => data.color = v, {type: "color"})),
+    field("Bot status (leave empty for none)", input(data.status, v => data.status = v, {maxLength: 128}))),
+
+  "Staff": () => [
+    card("Infractions", data.infractions.length ? data.infractions.map(x => el("div", {className: "line"},
+      el("div", {}, el("div", {textContent: `#${x.id} ${x.type}: ${x.member}`}),
+        el("div", {className: "dim", textContent: `${x.reason} (by ${x.by})`})),
+      el("button", {className: "btn plain", textContent: "Delete", onclick: async () => {
+        if (!confirm(`Delete infraction #${x.id}?`)) return;
+        try {
+          await api("/api/infractions/delete", {id: x.id});
+          data.infractions = data.infractions.filter(y => y.id !== x.id);
+          render(); note("Infraction deleted");
+        } catch (error) { note(error.message); }
+      }}))) : el("div", {className: "dim", textContent: "No infractions."})),
+    card("Shift time", data.shifts.length ? data.shifts.map(x => el("div", {className: "line"},
+      el("div", {textContent: x.member + (x.active ? " (on shift)" : "")}),
+      el("div", {className: "dim", textContent: x.minutes + " min"}))) : el("div", {className: "dim", textContent: "No shifts yet."}))],
+};
+
+function sender(kind) {
+  const channel = select(data.server.find(s => s.key === "log_channel").options, "", "Choose a channel");
+  channel.ariaLabel = "Channel to post the panel in";
+  const button = el("button", {className: "btn plain", textContent: "Post panel", onclick: async () => {
+    if (dirty) return note("Save your changes first");
+    button.disabled = true;
+    try { await api("/api/panel", {kind, channel: channel.value}); note("Panel posted"); }
+    catch (error) { note(error.message); }
+    button.disabled = false;
+  }});
+  return el("div", {className: "row"}, el("div", {className: "grow"}, channel), button);
+}
+
+function render() {
+  if (!views[page]) page = PAGES[0];
+  $("nav").replaceChildren(el("h1", {textContent: data.guild.name}), el("small", {textContent: data.guild.members + " members"}),
+    ...PAGES.map(name => el("button", {textContent: name, className: name === page ? "on" : "",
+      onclick: () => { page = name; location.hash = encodeURIComponent(name); render(); }})),
+    el("button", {textContent: "Sign out", className: "out", onclick: async () => { await api("/api/logout", {}); location.href = "/login"; }}));
+  $("main").replaceChildren(el("h2", {textContent: page}), ...[views[page]()].flat(2));
+}
+
+$("save").onclick = async () => {
+  $("save").disabled = true;
+  note("Saving…");
+  try {
+    await api("/api/save", {
+      config: Object.fromEntries(data.server.map(s => [s.key, s.value])),
+      texts: Object.fromEntries(data.texts.map(t => [t.key, t.value])),
+      questions: data.questions, color: data.color, status: data.status, disabled: data.disabled});
+    dirty = false;
+    note("All changes saved");
+  } catch (error) { note(error.message); $("save").disabled = false; }
+};
+window.onbeforeunload = () => dirty || undefined;
+
+async function load() {
+  try {
+    data = await api("/api/state");
+    if (data.ready) return render();
+    $("main").textContent = "Waiting for the bot to connect to your server…";
+  } catch (error) { $("main").textContent = error.message; }
+  setTimeout(load, 3000);
+}
+load();
+</script>
+</html>
