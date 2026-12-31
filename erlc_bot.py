@@ -1,5 +1,5 @@
 """ERLC Discord bot.  Requires: pip install "discord.py>=2.6" python-dotenv aiohttp"""
-import json, os, time, datetime as dt
+import json, os, re, time, datetime as dt
 import aiohttp, discord
 from discord import app_commands
 from discord.ext import commands
@@ -30,9 +30,18 @@ def cfg(key):
 
 def txt(key, **values):
     value = DATA.get("text", {}).get(key) or settings.TEXTS[key][2]
-    for name, replacement in values.items():
-        value = value.replace("{" + name + "}", str(replacement))
-    return value
+    # One pass, so braces typed into a reason or message are left alone.
+    return re.sub(r"\{(\w+)\}", lambda m: str(values.get(m[1], m[0])), value)
+
+def color(key="default"):
+    saved = DATA.get("colors", {}).get(key) or (DATA.get("color") if key == "default" else None)
+    return int((saved or settings.COLORS[key][1])[1:], 16)
+
+def questions():
+    return DATA.get("questions") or settings.QUESTIONS
+
+def infraction_types():
+    return DATA.get("infraction_types") or settings.INFRACTION_TYPES
 
 def is_staff(m: discord.Member):
     return m.guild_permissions.administrator or any(r.id == cfg("staff_role") for r in m.roles)
@@ -51,10 +60,9 @@ admin_only = check(lambda m: m.guild_permissions.administrator)
 def outranks(actor: discord.Member, target: discord.Member):
     return actor.id == actor.guild.owner_id or (target.id != actor.guild.owner_id and actor.top_role > target.top_role)
 
-def embed(title, body="", color=None):
-    if color is None:
-        color = int(DATA.get("color", settings.COLOR)[1:], 16)
-    return discord.Embed(title=title, description=body, color=color, timestamp=discord.utils.utcnow())
+def embed(title, body="", accent=None):
+    return discord.Embed(title=title[:256], description=body[:4096], color=color() if accent is None else accent,
+                         timestamp=discord.utils.utcnow())
 
 async def post(guild, key, **kwargs):
     ch = guild.get_channel(cfg(key) or 0)
@@ -63,24 +71,26 @@ async def post(guild, key, **kwargs):
     return ch
 
 async def reply(i, text):
-    await i.response.send_message(text, ephemeral=True)
+    await i.response.send_message(text[:2000], ephemeral=True, allowed_mentions=NO_PING)
 
 # ---------- Tickets ----------
 class CloseView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        self.children[0].label = txt("ticket_close_button")
 
     @discord.ui.button(label="Close ticket", style=discord.ButtonStyle.danger, custom_id="ticket:close")
     async def close(self, i: discord.Interaction, _):
         if not (is_staff(i.user) or i.channel.topic == str(i.user.id)):
-            return await reply(i, "You can't close this ticket.")
+            return await reply(i, txt("ticket_denied"))
         await i.response.defer()
         lines = [f"[{m.created_at:%d-%m %H:%M}] {m.author}: {m.content}"
                  async for m in i.channel.history(limit=None, oldest_first=True)]
-        path = f"{i.channel.name}.txt"
+        path = f"ticket-{i.channel.id}.txt"
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
-        await post(i.guild, "log_channel", content=f"Ticket closed by {i.user}", file=discord.File(path))
+        await post(i.guild, "log_channel", content=txt("ticket_log", user=i.user), file=discord.File(path),
+                   allowed_mentions=NO_PING)
         os.remove(path)
         await i.channel.delete()
 
@@ -89,11 +99,11 @@ class TicketView(discord.ui.View):
         super().__init__(timeout=None)
         self.children[0].label = txt("ticket_button")
 
-    @discord.ui.button(label="Open ticket", emoji="🎫", custom_id="ticket:open")
+    @discord.ui.button(label="Open ticket", custom_id="ticket:open")
     async def open(self, i: discord.Interaction, _):
         g = i.guild
         if any(c.topic == str(i.user.id) for c in g.text_channels):
-            return await reply(i, "You already have an open ticket.")
+            return await reply(i, txt("ticket_exists"))
         await i.response.defer(ephemeral=True)
         ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
               i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True),
@@ -101,49 +111,104 @@ class TicketView(discord.ui.View):
         role = g.get_role(cfg("staff_role") or 0)
         if role:
             ow[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
-        ch = await g.create_text_channel(f"ticket-{i.user.name}", overwrites=ow,
+        ch = await g.create_text_channel(txt("ticket_channel", user=i.user.name)[:100], overwrites=ow,
                                          category=g.get_channel(cfg("ticket_category") or 0),
                                          topic=str(i.user.id))
         await ch.send(txt("ticket_open", member=i.user.mention), view=CloseView())
-        await i.followup.send(f"Your ticket: {ch.mention}", ephemeral=True)
+        await i.followup.send(txt("ticket_created", channel=ch.mention), ephemeral=True)
 
 # ---------- Applications ----------
-class ApplyModal(discord.ui.Modal):
+PER_STEP = 5  # Discord's limit for one form
+
+class Application:
+    """Answers collected across the steps of one person's form."""
     def __init__(self):
-        super().__init__(title=txt("apply_form"))
-        for q in DATA.get("questions") or settings.QUESTIONS:
+        self.questions = list(questions())
+        self.answers = []
+
+class ApplyModal(discord.ui.Modal):
+    def __init__(self, application):
+        self.application, self.start = application, len(application.answers)
+        self.pages = -(-len(application.questions) // PER_STEP)
+        title = txt("apply_form")[:38]
+        if self.pages > 1:
+            title += f" ({self.start // PER_STEP + 1}/{self.pages})"
+        super().__init__(title=title)
+        for q in application.questions[self.start:self.start + PER_STEP]:
             self.add_item(discord.ui.TextInput(
                 label=q["label"], max_length=900 if q["long"] else 100,
                 style=discord.TextStyle.paragraph if q["long"] else discord.TextStyle.short))
 
     async def on_submit(self, i: discord.Interaction):
-        e = embed("New application", f"From {i.user.mention}")
-        for item in self.children:
-            e.add_field(name=item.label, value=item.value, inline=False)
-        e.set_footer(text=str(i.user.id))
-        ch = await post(i.guild, "application_channel", embed=e, view=ReviewView())
-        await reply(i, "Your application has been sent!" if ch else "The application channel isn't set up.")
+        app = self.application
+        if len(app.answers) != self.start:
+            return await reply(i, txt("apply_stale"))
+        app.answers += [(item.label, item.value) for item in self.children]
+        if len(app.answers) < len(app.questions):
+            message = txt("apply_next", page=self.start // PER_STEP + 1, pages=self.pages)
+            return await i.response.send_message(message[:2000], view=ContinueView(app), ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        sent = await post_application(i, app.answers)
+        await i.followup.send(txt("apply_sent" if sent else "apply_no_channel"), ephemeral=True)
+
+class ContinueView(discord.ui.View):
+    def __init__(self, application):
+        super().__init__(timeout=900)
+        self.application, self.start = application, len(application.answers)
+        self.children[0].label = txt("apply_continue")
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
+    async def resume(self, i: discord.Interaction, _):
+        if len(self.application.answers) != self.start:
+            return await reply(i, txt("apply_stale"))
+        await i.response.send_modal(ApplyModal(self.application))
+
+def application_embeds(user, answers):
+    """Splits long applications, since Discord caps one message at 6000 characters."""
+    def new():
+        e = embed(txt("apply_new_title"), txt("apply_from", member=user.mention))
+        e.set_footer(text=str(user.id))
+        return e
+    pages = [new()]
+    for number, (label, value) in enumerate(answers, 1):
+        name = f"{number}. {label}"
+        if pages[-1].fields and len(pages[-1]) + len(name) + len(value) > 5200:
+            pages.append(new())
+        pages[-1].add_field(name=name, value=value, inline=False)
+    return pages
+
+async def post_application(i, answers):
+    ch = i.guild.get_channel(cfg("application_channel") or 0)
+    if not ch:
+        return False
+    pages = application_embeds(i.user, answers)
+    for page in pages[:-1]:
+        await ch.send(embed=page)
+    await ch.send(embed=pages[-1], view=ReviewView())  # buttons go under the last part
+    return True
 
 class ReviewView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        self.children[0].label = txt("apply_accept")
+        self.children[1].label = txt("apply_deny")
 
     async def decide(self, i: discord.Interaction, accepted: bool):
         if not is_hr(i.user):
-            return await reply(i, "Only HR can decide on applications.")
+            return await reply(i, txt("apply_hr_only"))
         await i.response.defer()
         e = i.message.embeds[0]
         member = i.guild.get_member(int(e.footer.text))
-        word = "accepted ✅" if accepted else "denied ❌"
+        word = txt("apply_accepted_word" if accepted else "apply_denied_word")
         if member:
             role = i.guild.get_role(cfg("staff_role") or 0)
             if accepted and role:
                 await member.add_roles(role)
             try:
-                await member.send(f"Your application to {i.guild.name} was {word}")
+                await member.send(txt("apply_dm", server=i.guild.name, result=word)[:2000])
             except discord.Forbidden:
                 pass
-        e.add_field(name="Result", value=f"{word} by {i.user.mention}", inline=False)
+        e.add_field(name=txt("apply_result_label"), value=txt("apply_result", result=word, by=i.user.mention), inline=False)
         await i.message.edit(embed=e, view=None)
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, custom_id="app:yes")
@@ -159,9 +224,11 @@ class ApplyView(discord.ui.View):
         super().__init__(timeout=None)
         self.children[0].label = txt("apply_button")
 
-    @discord.ui.button(label="Apply", emoji="📝", style=discord.ButtonStyle.primary, custom_id="app:open")
+    @discord.ui.button(label="Apply", style=discord.ButtonStyle.primary, custom_id="app:open")
     async def apply(self, i: discord.Interaction, _):
-        await i.response.send_modal(ApplyModal())
+        if not i.guild.get_channel(cfg("application_channel") or 0):
+            return await reply(i, txt("apply_no_channel"))
+        await i.response.send_modal(ApplyModal(Application()))
 
 # ---------- Panels ----------
 async def send_panel(channel, kind):
@@ -238,14 +305,14 @@ async def setup(i: discord.Interaction, staff_role: discord.Role, hr_role: disco
                           promo_channel=promotions.id, infract_channel=infractions.id,
                           session_channel=sessions.id, ticket_category=ticket_category.id)
     save()
-    await reply(i, "Setup saved ✅")
+    await reply(i, txt("setup_done"))
 
 @tree.command(description="Make the bot say something")
 @staff_only
 async def say(i: discord.Interaction, message: str):
     await i.channel.send(message, allowed_mentions=NO_PING)
-    await reply(i, "Sent.")
-    await post(i.guild, "log_channel", content=f"{i.user} used /say: {message[:1800]}", allowed_mentions=NO_PING)
+    await reply(i, txt("sent"))
+    await post(i.guild, "log_channel", content=txt("say_log", user=i.user, message=message[:1600])[:2000], allowed_mentions=NO_PING)
 
 @tree.command(name="embed", description="Send an embed")
 @staff_only
@@ -253,33 +320,40 @@ async def embed_cmd(i: discord.Interaction, title: app_commands.Range[str, 1, 25
     try:
         accent = discord.Color.from_str("#" + color.lstrip("#")) if color else None
     except ValueError:
-        return await reply(i, "The color must be hex, e.g. FF0000.")
+        return await reply(i, txt("bad_color"))
     await i.channel.send(embed=embed(title, text.replace("\\n", "\n"), accent))
-    await reply(i, "Sent.")
+    await reply(i, txt("sent"))
 
 @tree.command(description="Promote a staff member")
 @hr_only
 async def promote(i: discord.Interaction, member: discord.Member, new_role: discord.Role, reason: str):
     if new_role >= i.user.top_role and i.user.id != i.guild.owner_id:
-        return await reply(i, "You can only give roles below your own.")
+        return await reply(i, txt("promo_too_high"))
     await member.add_roles(new_role, reason=reason)
-    e = embed("🎉 Promotion", f"{member.mention} has been promoted to {new_role.mention}\n**Reason:** {reason}\n**By:** {i.user.mention}", 0x38A169)
+    values = dict(member=member.mention, role=new_role.mention, reason=reason, by=i.user.mention)
+    e = embed(txt("promo_title", **values), txt("promo_text", **values), color("promotion"))
     await post(i.guild, "promo_channel", content=member.mention, embed=e)
-    await reply(i, "Promoted.")
+    await reply(i, txt("promo_done"))
+
+async def suggest_types(i: discord.Interaction, current: str):
+    return [app_commands.Choice(name=n, value=n) for n in infraction_types() if current.lower() in n.lower()][:25]
 
 @tree.command(description="Give a staff member an infraction")
-@app_commands.choices(type=[app_commands.Choice(name=n, value=n) for n in ("Warning", "Strike", "Demotion", "Suspension", "Termination")])
+@app_commands.autocomplete(type=suggest_types)
 @hr_only
 async def infract(i: discord.Interaction, member: discord.Member, type: str, reason: str):
     if not outranks(i.user, member):
-        return await reply(i, "You can't punish someone of the same or higher rank.")
+        return await reply(i, txt("infract_rank"))
+    if type not in infraction_types():
+        return await reply(i, txt("infract_bad_type"))
     num = DATA["next_id"]
     DATA["next_id"] += 1
     DATA["infractions"].append(dict(id=num, user=member.id, type=type, reason=reason, by=i.user.id))
     save()
-    e = embed(f"⚠️ Infraction #{num}: {type}", f"**Staff:** {member.mention}\n**Reason:** {reason}\n**By:** {i.user.mention}", 0xDD6B20)
+    values = dict(number=num, type=type, member=member.mention, reason=reason, by=i.user.mention)
+    e = embed(txt("infract_title", **values), txt("infract_text", **values), color("infraction"))
     await post(i.guild, "infract_channel", content=member.mention, embed=e)
-    await reply(i, "Recorded. Remove any roles manually.")
+    await reply(i, txt("infract_done"))
 
 @tree.command(description="View or delete infractions")
 @hr_only
@@ -287,88 +361,89 @@ async def infractions(i: discord.Interaction, member: discord.Member, delete_id:
     if delete_id is not None:
         DATA["infractions"] = [x for x in DATA["infractions"] if not (x["id"] == delete_id and x["user"] == member.id)]
         save()
-    text = "\n".join(f"#{x['id']} {x['type']}: {x['reason']}" for x in DATA["infractions"] if x["user"] == member.id)
-    await reply(i, text[-1900:] or "No infractions.")
+    lines = "\n".join(txt("infract_line", number=x["id"], type=x["type"], reason=x["reason"])
+                      for x in DATA["infractions"] if x["user"] == member.id)
+    await reply(i, lines[-1900:] or txt("infract_none"))
 
 async def punish(i, member, reason, action):
     if not outranks(i.user, member) or not outranks(i.guild.me, member):
-        return await reply(i, "The role hierarchy doesn't allow that.")
+        return await reply(i, txt("mod_hierarchy"))
     await i.response.defer(ephemeral=True)
     try:
-        await member.send(f"You have been {action} from {i.guild.name}. Reason: {reason}")
+        await member.send(txt(f"{action}_dm", server=i.guild.name, reason=reason)[:2000])
     except discord.Forbidden:
         pass
-    if action == "banned":
+    if action == "ban":
         await member.ban(reason=reason)
     else:
         await member.kick(reason=reason)
-    await post(i.guild, "log_channel", embed=embed(f"Member {action}", f"{member} by {i.user.mention}\n{reason}", 0xE53E3E))
-    await i.followup.send(f"{member} has been {action}.", ephemeral=True)
+    log = embed(txt(f"{action}_title"), txt("mod_log", user=member, by=i.user.mention, reason=reason), color("moderation"))
+    await post(i.guild, "log_channel", embed=log)
+    await i.followup.send(txt(f"{action}_done", user=member), ephemeral=True)
 
 @tree.command(description="Ban a member")
 @app_commands.default_permissions(ban_members=True)
 @app_commands.checks.has_permissions(ban_members=True)
 async def ban(i: discord.Interaction, member: discord.Member, reason: str):
-    await punish(i, member, reason, "banned")
+    await punish(i, member, reason, "ban")
 
 @tree.command(description="Kick a member")
 @app_commands.default_permissions(kick_members=True)
 @app_commands.checks.has_permissions(kick_members=True)
 async def kick(i: discord.Interaction, member: discord.Member, reason: str):
-    await punish(i, member, reason, "kicked")
+    await punish(i, member, reason, "kick")
 
 @tree.command(description="Unban by user ID")
 @app_commands.checks.has_permissions(ban_members=True)
 async def unban(i: discord.Interaction, user_id: str):
     await i.guild.unban(discord.Object(id=int(user_id)))
-    await reply(i, "Unbanned.")
+    await reply(i, txt("unban_done"))
 
 @tree.command(description="Give a timeout")
 @app_commands.checks.has_permissions(moderate_members=True)
 async def timeout(i: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 40320], reason: str):
     if not outranks(i.user, member):
-        return await reply(i, "The role hierarchy doesn't allow that.")
+        return await reply(i, txt("mod_hierarchy"))
     await member.timeout(dt.timedelta(minutes=minutes), reason=reason)
-    await reply(i, "Timeout given.")
+    await reply(i, txt("timeout_done"))
 
 @tree.command(description="Delete messages")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def clear(i: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
     await i.response.defer(ephemeral=True)
     deleted = await i.channel.purge(limit=amount)
-    await i.followup.send(f"Deleted {len(deleted)} messages.", ephemeral=True)
+    await i.followup.send(txt("clear_done", count=len(deleted)), ephemeral=True)
 
 @tree.command(name="ticket-panel", description="Send the ticket panel")
 @admin_only
 async def ticket_panel(i: discord.Interaction):
     await send_panel(i.channel, "ticket")
-    await reply(i, "Sent.")
+    await reply(i, txt("sent"))
 
 @tree.command(name="application-panel", description="Send the application panel")
 @admin_only
 async def apply_panel(i: discord.Interaction):
     await send_panel(i.channel, "apply")
-    await reply(i, "Sent.")
+    await reply(i, txt("sent"))
 
 # ---------- Roles ----------
-ACCENT_ADD, ACCENT_REMOVE, ACCENT_CREATE = 0x57F287, 0xED4245, 0x5865F2
 EPHEMERAL_REPLY = False  # for success replies; errors are only visible to the user
 
-def container(title, body, color):
+def container(title, body, accent):
     view = discord.ui.LayoutView()
     view.add_item(discord.ui.Container(
-        discord.ui.TextDisplay(f"## {title}"),
+        discord.ui.TextDisplay(f"## {title[:200]}"),
         discord.ui.Separator(spacing=discord.SeparatorSpacing.small),
-        discord.ui.TextDisplay(body),
-        accent_color=color))
+        discord.ui.TextDisplay(body[:3500]),
+        accent_color=accent))
     return view
 
-async def respond(i, title, body, color, ephemeral=EPHEMERAL_REPLY):
-    await i.response.send_message(view=container(title, body, color), ephemeral=ephemeral, allowed_mentions=NO_PING)
+async def respond(i, title, body, accent, ephemeral=EPHEMERAL_REPLY):
+    await i.response.send_message(view=container(title, body, accent), ephemeral=ephemeral, allowed_mentions=NO_PING)
 
-async def send_log(guild, title, body, color):
+async def send_log(guild, title, body, accent):
     try:
-        await post(guild, "log_channel", view=container(title, body, color), allowed_mentions=NO_PING)
+        await post(guild, "log_channel", view=container(title, body, accent), allowed_mentions=NO_PING)
     except discord.HTTPException as error:
         print(repr(error))
 
@@ -385,34 +460,34 @@ def parse_color(text):
 
 def role_manage_error(i, role):
     if role.managed:
-        return "That role is managed by an integration and can't be changed."
+        return txt("role_managed")
     if role.is_default():
-        return "@everyone can't be added or removed."
+        return txt("role_everyone")
     if role >= i.guild.me.top_role:
-        return "I can't manage a role that is higher than or equal to my highest role."
+        return txt("role_above_bot")
     if i.user.id != i.guild.owner_id and role >= i.user.top_role:
-        return "You can't manage a role that is higher than or equal to your highest role."
+        return txt("role_above_you")
     return None
 
 role_group = app_commands.Group(name="role", description="Manage roles", guild_only=True,
                                 default_permissions=discord.Permissions(manage_roles=True))
 
 async def change_role(i, user, role, adding):
-    failed = "Role Add Failed" if adding else "Role Remove Failed"
+    failed = txt("role_add_failed" if adding else "role_remove_failed")
     if not isinstance(user, discord.Member):
-        return await respond(i, failed, "That user is not in this server.", ACCENT_REMOVE, True)
+        return await respond(i, failed, txt("role_not_member"), color("role_remove"), True)
     error = role_manage_error(i, role)
     if not error and (user.get_role(role.id) is not None) == adding:
-        error = "That member already has this role." if adding else "That member doesn't have this role."
+        error = txt("role_has" if adding else "role_missing")
     if error:
-        return await respond(i, failed, error, ACCENT_REMOVE, True)
+        return await respond(i, failed, error, color("role_remove"), True)
     action = user.add_roles if adding else user.remove_roles
     await action(role, reason=f"/role by {i.user}")
-    title = "Role Added" if adding else "Role Removed"
-    color = ACCENT_ADD if adding else ACCENT_REMOVE
-    body = f"**Member:** {user.mention}\n**Role:** {role.mention}\n**By:** {i.user.mention}"
-    await respond(i, title, body, color)
-    await send_log(i.guild, title, body, color)
+    title = txt("role_added" if adding else "role_removed")
+    accent = color("role_add" if adding else "role_remove")
+    body = txt("role_change", member=user.mention, role=role.mention, by=i.user.mention)
+    await respond(i, title, body, accent)
+    await send_log(i.guild, title, body, accent)
 
 @role_group.command(name="add", description="Give a member a role")
 @app_commands.checks.has_permissions(manage_roles=True)
@@ -430,11 +505,11 @@ async def role_remove(i: discord.Interaction, user: discord.Member | discord.Use
 async def role_create(i: discord.Interaction, name: app_commands.Range[str, 1, 100], color: str | None = None):
     value = parse_color(color) if color else 0
     if value is None:
-        return await respond(i, "Role Create Failed", "Invalid color. Use e.g. #FF0000.", ACCENT_REMOVE, True)
+        return await respond(i, txt("role_create_failed"), txt("role_bad_color"), color("role_remove"), True)
     role = await i.guild.create_role(name=name, colour=discord.Colour(value), reason=f"/role by {i.user}")
-    body = f"**Role:** {role.mention}\n**By:** {i.user.mention}"
-    await respond(i, "Role Created", body, ACCENT_CREATE)
-    await send_log(i.guild, "Role Created", body, ACCENT_CREATE)
+    title, body = txt("role_created"), txt("role_create_text", role=role.mention, by=i.user.mention)
+    await respond(i, title, body, color("role_create"))
+    await send_log(i.guild, title, body, color("role_create"))
 
 tree.add_command(role_group)
 
@@ -445,11 +520,11 @@ tree.add_command(role_group)
 async def session(i: discord.Interaction, status: str):
     ch = i.guild.get_channel(cfg("session_channel") or 0)
     if not ch:
-        return await reply(i, "Run /setup first.")
+        return await reply(i, txt("setup_needed"))
     msg = await ch.send(embed=embed(txt(f"{status}_title"), txt(f"{status}_text")))
     if status == "poll":
         await msg.add_reaction("✅")
-    await reply(i, "Sent.")
+    await reply(i, txt("sent"))
 
 @tree.command(description="Start or end your shift")
 @staff_only
@@ -458,20 +533,20 @@ async def shift(i: discord.Interaction):
     start = DATA["shifts"].pop(uid, None)
     if start is None:
         DATA["shifts"][uid] = time.time()
-        text = "🟢 Shift started."
+        text = txt("shift_start")
     else:
         mins = int((time.time() - start) / 60)
         DATA["totals"][uid] = DATA["totals"].get(uid, 0) + mins
-        text = f"🔴 Shift ended: {mins} min. Total: {DATA['totals'][uid]} min."
+        text = txt("shift_end", minutes=mins, total=DATA["totals"][uid])
     save()
     await reply(i, text)
-    await post(i.guild, "log_channel", content=f"{i.user}: {text}")
+    await post(i.guild, "log_channel", content=txt("shift_log", user=i.user, text=text)[:2000], allowed_mentions=NO_PING)
 
 @tree.command(description="Request a leave of absence (LOA)")
 @staff_only
 async def loa(i: discord.Interaction, days: app_commands.Range[int, 1, 90], reason: str):
-    await post(i.guild, "log_channel", embed=embed("📅 LOA request", f"{i.user.mention}: {days} days\n{reason}"))
-    await reply(i, "Sent to management.")
+    await post(i.guild, "log_channel", embed=embed(txt("loa_title"), txt("loa_text", member=i.user.mention, days=days, reason=reason)))
+    await reply(i, txt("loa_done"))
 
 async def erlc(method, url, **kwargs):
     if not ERLC_KEY:
@@ -485,11 +560,11 @@ async def erlc_status(i: discord.Interaction):
     await i.response.defer()
     status, d = await erlc("GET", ERLC_API + "?Players=true")
     if status != 200:
-        return await i.followup.send(f"Couldn't fetch data (error {status}).")
+        return await i.followup.send(txt("erlc_error", error=status))
     names = "\n".join(f"{p['Player'].split(':')[0]} ({p['Team']})" for p in d.get("Players", []))
-    e = embed(d["Name"], names[:4000] or "No players online.")
-    e.add_field(name="Players", value=f"{d['CurrentPlayers']}/{d['MaxPlayers']}")
-    e.add_field(name="Join code", value=d.get("JoinKey", "?"))
+    e = embed(d["Name"], names[:4000] or txt("erlc_empty"))
+    e.add_field(name=txt("erlc_players"), value=f"{d['CurrentPlayers']}/{d['MaxPlayers']}")
+    e.add_field(name=txt("erlc_code"), value=d.get("JoinKey", "?"))
     await i.followup.send(embed=e)
 
 @tree.command(name="erlc-command", description="Run an in-game command, e.g. :h Hello")
@@ -497,18 +572,19 @@ async def erlc_status(i: discord.Interaction):
 async def erlc_command(i: discord.Interaction, command: str):
     await i.response.defer(ephemeral=True)
     status, _ = await erlc("POST", ERLC_API + "/command", json={"command": command})
-    await i.followup.send("Done ✅" if status == 200 else f"Error {status}.", ephemeral=True)
-    await post(i.guild, "log_channel", content=f"{i.user} ran `{command[:200]}` (status {status})")
+    await i.followup.send(txt("erlc_done") if status == 200 else txt("erlc_failed", error=status), ephemeral=True)
+    await post(i.guild, "log_channel", content=txt("erlc_log", user=i.user, command=command[:200], status=status)[:2000],
+               allowed_mentions=NO_PING)
 
 @tree.error
 async def on_error(i: discord.Interaction, error):
     if is_disabled(i):
-        message = "That command is turned off."
+        message = txt("command_off")
     elif isinstance(error, app_commands.CheckFailure):
-        message = "You don't have access to that command."
+        message = txt("no_access")
     else:
         print(repr(error))
-        message = "Something went wrong. Check the bot's permissions and the console."
+        message = txt("error")
     if i.response.is_done():
         await i.followup.send(message, ephemeral=True)
     else:

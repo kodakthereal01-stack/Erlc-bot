@@ -97,7 +97,11 @@ async def state(request):
                    "value": data.get("text", {}).get(key) or default}
                   for key, (group, label, default, limit) in settings.TEXTS.items()],
         "questions": data.get("questions") or settings.QUESTIONS,
-        "color": data.get("color", settings.COLOR),
+        "colors": [{"key": key, "label": label,
+                    "value": data.get("colors", {}).get(key) or (key == "default" and data.get("color")) or default}
+                   for key, (label, default) in settings.COLORS.items()],
+        "types": data.get("infraction_types") or settings.INFRACTION_TYPES,
+        "maxQuestions": settings.MAX_QUESTIONS,
         "status": data.get("status", ""),
         "disabled": data.get("disabled", []),
         "commands": [{"name": c.name, "description": c.description}
@@ -127,16 +131,22 @@ async def save(request):
             if value and value != default:
                 texts[key] = value
         questions = [{"label": str(q["label"]).strip(), "long": bool(q["long"])} for q in body["questions"]]
-        need(1 <= len(questions) <= 5, "The application form needs 1 to 5 questions.")
+        need(1 <= len(questions) <= settings.MAX_QUESTIONS,
+             f"The application form needs 1 to {settings.MAX_QUESTIONS} questions.")
         need(all(1 <= len(q["label"]) <= 45 for q in questions), "Each question needs 1 to 45 characters.")
-        color, status = str(body["color"]), str(body["status"]).strip()
-        need(re.fullmatch("#[0-9a-fA-F]{6}", color), "The color must look like #2B6CB0.")
+        colors = {key: str(body["colors"][key]) for key in settings.COLORS}
+        need(all(re.fullmatch("#[0-9a-fA-F]{6}", c) for c in colors.values()), "Colors must look like #2B6CB0.")
+        types = [str(t).strip() for t in body["types"]]
+        need(1 <= len(types) <= 25 and all(1 <= len(t) <= 50 for t in types) and len(set(types)) == len(types),
+             "Use 1 to 25 different infraction types, each up to 50 characters.")
+        status = str(body["status"]).strip()
         need(len(status) <= 128, "Bot status: 128 characters at most.")
         names = {c.name for c in app["bot"].tree.get_commands()} - {"setup"}
         disabled = sorted(names & set(body["disabled"]))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise Invalid("That request was incomplete. Reload the page and try again.")
-    data.update(config=config, text=texts, questions=questions, color=color, status=status, disabled=disabled)
+    data.update(config=config, text=texts, questions=questions, colors=colors, infraction_types=types,
+                status=status, disabled=disabled)
     app["save"]()
     await app["apply_status"]()
     return web.json_response({})
