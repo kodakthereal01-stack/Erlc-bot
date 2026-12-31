@@ -19,6 +19,8 @@ h2{margin:0 0 18px;font-size:22px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
 .card h3{margin:0 0 12px;font-size:15px}
 summary{cursor:pointer;font-weight:600}
+.pic{display:block;max-width:100%;max-height:160px;margin-top:8px;border-radius:8px}
+.pic[hidden],.btn[hidden]{display:none}
 details[open] summary{margin-bottom:14px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
 label{display:block;color:var(--dim);font-size:13px;margin-bottom:5px}
@@ -50,7 +52,8 @@ footer{position:fixed;bottom:18px;right:18px;background:var(--card);border:1px s
 <footer><span id="note" class="dim" role="status">All changes saved</span><button class="btn" id="save" disabled>Save changes</button></footer>
 <script>
 const $ = id => document.getElementById(id);
-const PAGES = ["Server setup", "Messages", "Applications", "Commands", "Appearance", "Staff"];
+const PAGES = ["Send", "Server setup", "Messages", "Applications", "Commands", "Appearance", "Staff"];
+const PLACES = {"Welcome message": "welcome", "Tickets": "ticket", "Applications": "apply", "Sessions": "session"};
 const open = new Set(["Welcome message"]);
 let data, dirty = false, page = location.hash ? decodeURIComponent(location.hash.slice(1)) : PAGES[0];
 
@@ -86,7 +89,83 @@ async function api(path, body) {
   return result;
 }
 
+// A picture uploaded from the user's device.
+function picture(label, value, set, touched = changed) {
+  const preview = el("img", {className: "pic", alt: label});
+  const file = el("input", {type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", hidden: true});
+  const upload = el("button", {className: "btn plain", onclick: () => file.click()});
+  const remove = el("button", {className: "btn plain", textContent: "Remove", onclick: () => update("")});
+  const show = next => {
+    preview.hidden = remove.hidden = !next;
+    preview.src = next.startsWith("https://") ? next : next ? "/images/" + next : "";
+    upload.textContent = next ? "Change picture" : "Upload picture";
+  };
+  const update = next => { set(next); show(next); touched(); };
+  file.onchange = () => {
+    const picked = file.files[0];
+    if (!picked) return;
+    if (picked.size > 8 * 1024 * 1024) return note("Pictures must be under 8 MB");
+    const reader = new FileReader();
+    reader.onload = async () => {
+      note("Uploading…");
+      try { update((await api("/api/upload", {data: reader.result.split(",")[1]})).name); }
+      catch (error) { note(error.message); }
+      file.value = "";
+    };
+    reader.readAsDataURL(picked);
+  };
+  show(value);
+  return el("div", {className: "field"}, el("label", {textContent: label}),
+    el("div", {className: "row"}, upload, remove), file, preview);
+}
+function pictures(place) {
+  return el("div", {}, ["top", "bottom"].map(side => picture(side === "top" ? "Picture above the text" : "Picture under the text",
+    data.images[place + "_" + side], v => data.images[place + "_" + side] = v)));
+}
+
+// The message being written; it is sent, not saved, so editing it doesn't mark settings as changed.
+const draft = {to: "channel", target: "", style: "embed", title: "", message: "", color: "#2B6CB0", top: "", bottom: ""};
+function compose() {
+  const write = (key, props, tag) => {
+    const node = input(draft[key], () => {}, props, tag);
+    node.oninput = () => draft[key] = node.value;
+    return node;
+  };
+  const choice = (key, options) => {
+    const node = el("select", {}, options.map(([value, label]) => el("option", {value, textContent: label})));
+    node.value = draft[key];
+    node.onchange = () => { draft[key] = node.value; if (key === "to") draft.target = ""; render(); };
+    return node;
+  };
+  const target = select(draft.to === "dm" ? data.members : data.textChannels, draft.target,
+    draft.to === "dm" ? "Choose a member" : "Choose a channel");
+  target.onchange = () => draft.target = target.value;
+  const slot = side => picture(side === "top" ? "Picture above the text" : "Picture under the text",
+    draft[side], v => draft[side] = v, () => note("Picture added to your message"));
+  const button = el("button", {className: "btn", textContent: "Send", onclick: async () => {
+    const who = target.selectedOptions[0].textContent;
+    if (!draft.target) return note("Pick a channel or member first");
+    if (!confirm(`Send this to ${who}?`)) return;
+    button.disabled = true;
+    try { await api("/api/send", draft); note("Sent to " + who); }
+    catch (error) { note(error.message); }
+    button.disabled = false;
+  }});
+  const embed = draft.style === "embed";
+  return card("New message",
+    el("div", {className: "grid"},
+      field("Send as", choice("to", [["channel", "Message in a channel"], ["dm", "Direct message to a member"]])),
+      field(draft.to === "dm" ? "Member" : "Channel", target),
+      field("Style", choice("style", [["embed", "Embed with pictures"], ["text", "Plain text"]]))),
+    embed ? [slot("top"), field("Title", write("title", {maxLength: 256}))] : [],
+    field("Text", write("message", {maxLength: embed ? 3700 : 2000}, "textarea")),
+    embed ? [slot("bottom"), field("Color", write("color", {type: "color"}))] : [],
+    button);
+}
+
 const views = {
+  "Send": compose,
+
   "Server setup": () => card("Roles and channels", el("div", {className: "grid"}, data.server.map(item => {
     const node = select(item.options, item.value, "Not set");
     node.onchange = () => { item.value = node.value; changed(); };
@@ -105,6 +184,7 @@ const views = {
             return field(t.label + (words.length ? " · " + words.join(" ") : ""),
               input(t.value, v => t.value = v, {maxLength: t.max, placeholder: t.default}, t.max > 300 ? "textarea" : "input"));
           }),
+          PLACES[group] ? pictures(PLACES[group]) : [],
           group === "Tickets" ? sender("ticket") : group === "Applications" ? sender("apply") : []);
         box.ontoggle = () => box.open ? open.add(group) : open.delete(group);
         return box;
@@ -195,7 +275,7 @@ $("save").onclick = async () => {
     await api("/api/save", {
       config: Object.fromEntries(data.server.map(s => [s.key, s.value])),
       texts: Object.fromEntries(data.texts.map(t => [t.key, t.value])),
-      questions: data.questions, colors: Object.fromEntries(data.colors.map(c => [c.key, c.value])), types: data.types, status: data.status, disabled: data.disabled});
+      questions: data.questions, colors: Object.fromEntries(data.colors.map(c => [c.key, c.value])), types: data.types, status: data.status, disabled: data.disabled, images: data.images});
     dirty = false;
     note("All changes saved");
   } catch (error) { note(error.message); $("save").disabled = false; }

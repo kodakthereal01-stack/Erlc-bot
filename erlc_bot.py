@@ -4,7 +4,7 @@ import aiohttp, discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
-import dashboard, settings
+import dashboard, media, settings
 
 load_dotenv()
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -13,6 +13,8 @@ ERLC_API = "https://api.erlc.gg/v2/server"
 # On Railway, a volume keeps settings across deploys.
 DATA_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "data.json")
 NO_PING = discord.AllowedMentions.none()
+PING_USERS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+IMAGE_DIR = os.path.join(os.path.dirname(DATA_FILE), "images")
 
 try:
     with open(DATA_FILE, encoding="utf-8") as f:
@@ -63,6 +65,17 @@ def outranks(actor: discord.Member, target: discord.Member):
 def embed(title, body="", accent=None):
     return discord.Embed(title=title[:256], description=body[:4096], color=color() if accent is None else accent,
                          timestamp=discord.utils.utcnow())
+
+def card(title="", body="", accent=None, place=None, top="", bottom="", **extra):
+    """A boxed message; `place` picks the pictures saved for it in the dashboard."""
+    if place:
+        images = DATA.get("images", {})
+        top, bottom = images.get(f"{place}_top", ""), images.get(f"{place}_bottom", "")
+    return media.card(IMAGE_DIR, title, body, color() if accent is None else accent, top, bottom, **extra)
+
+async def send_card(target, *args, mentions=NO_PING, **kwargs):
+    view, files = card(*args, **kwargs)
+    return await target.send(view=view, files=files, allowed_mentions=mentions)
 
 async def post(guild, key, **kwargs):
     ch = guild.get_channel(cfg(key) or 0)
@@ -232,10 +245,22 @@ class ApplyView(discord.ui.View):
 
 # ---------- Panels ----------
 async def send_panel(channel, kind):
-    if kind == "ticket":
-        await channel.send(embed=embed(txt("ticket_title"), txt("ticket_text")), view=TicketView())
-    else:
-        await channel.send(embed=embed(txt("apply_title"), txt("apply_text")), view=ApplyView())
+    # Reuses the registered view's button, so panels keep working after a restart.
+    original = (TicketView() if kind == "ticket" else ApplyView()).children[0]
+    button = discord.ui.Button(label=original.label, style=original.style, custom_id=original.custom_id)
+    button.callback = original.callback
+    await send_card(channel, txt(f"{kind}_title"), txt(f"{kind}_text"), place=kind, button=button)
+
+async def dm(member, **card_args):
+    """Sends a direct message. False if the member doesn't accept them."""
+    try:
+        if "content" in card_args:
+            await member.send(card_args["content"], allowed_mentions=NO_PING)
+        else:
+            await send_card(member, **card_args)
+    except discord.Forbidden:
+        return False
+    return True
 
 async def apply_status():
     status = DATA.get("status")
@@ -259,7 +284,8 @@ class Bot(commands.Bot):
         password = os.getenv("DASHBOARD_PASSWORD")
         if password:
             port = int(os.getenv("PORT", "8080"))
-            await dashboard.start(dashboard.create_app(self, DATA, save, send_panel, apply_status, password), port)
+            await dashboard.start(dashboard.create_app(self, DATA, save, send_panel, apply_status, password,
+                                                     IMAGE_DIR, send_card, dm), port)
             print(f"Dashboard listening on port {port}")
         else:
             print("Dashboard is off: set DASHBOARD_PASSWORD to turn it on.")
@@ -290,9 +316,10 @@ async def on_member_join(member: discord.Member):
     if role:
         await member.add_roles(role, reason="Join role")
     values = dict(member=member.mention, server=member.guild.name, count=member.guild.member_count)
-    e = embed(txt("welcome_title", **values), txt("welcome_text", **values))
-    e.set_thumbnail(url=member.display_avatar.url)
-    await post(member.guild, "welcome_channel", content=member.mention, embed=e)
+    channel = member.guild.get_channel(cfg("welcome_channel") or 0)
+    if channel:
+        await send_card(channel, txt("welcome_title", **values), txt("welcome_text", **values), place="welcome",
+                        thumbnail=member.display_avatar.url, mentions=PING_USERS)
 
 @tree.command(description="Set up the bot")
 @admin_only
@@ -314,15 +341,45 @@ async def say(i: discord.Interaction, message: str):
     await reply(i, txt("sent"))
     await post(i.guild, "log_channel", content=txt("say_log", user=i.user, message=message[:1600])[:2000], allowed_mentions=NO_PING)
 
-@tree.command(name="embed", description="Send an embed")
+async def read_picture(attachment):
+    """Stores an uploaded attachment. Returns "" for none and None if it isn't usable."""
+    if not attachment:
+        return ""
+    if attachment.size > media.MAX_BYTES:
+        return None
+    return media.store(IMAGE_DIR, await attachment.read())
+
+@tree.command(name="embed", description="Send an embed, with pictures if you like")
+@app_commands.describe(top_picture="Shown above the text", bottom_picture="Shown under the text")
 @staff_only
-async def embed_cmd(i: discord.Interaction, title: app_commands.Range[str, 1, 256], text: str, color: str = ""):
+async def embed_cmd(i: discord.Interaction, title: app_commands.Range[str, 1, 256], text: str, color: str = "",
+                    top_picture: discord.Attachment | None = None, bottom_picture: discord.Attachment | None = None):
     try:
         accent = discord.Color.from_str("#" + color.lstrip("#")) if color else None
     except ValueError:
         return await reply(i, txt("bad_color"))
-    await i.channel.send(embed=embed(title, text.replace("\\n", "\n"), accent))
-    await reply(i, txt("sent"))
+    await i.response.defer(ephemeral=True)
+    top, bottom = await read_picture(top_picture), await read_picture(bottom_picture)
+    if top is None or bottom is None:
+        return await i.followup.send(txt("bad_picture"), ephemeral=True)
+    await send_card(i.channel, title, text.replace("\\n", "\n"), accent, top=top, bottom=bottom)
+    await i.followup.send(txt("sent"), ephemeral=True)
+
+@tree.command(name="dm", description="Send a member a direct message")
+@app_commands.describe(title="Adds a boxed layout with this heading", picture="Shown above the text")
+@staff_only
+async def dm_cmd(i: discord.Interaction, member: discord.Member, message: app_commands.Range[str, 1, 2000],
+                 title: app_commands.Range[str, 1, 256] | None = None, picture: discord.Attachment | None = None):
+    await i.response.defer(ephemeral=True)
+    top = await read_picture(picture)
+    if top is None:
+        return await i.followup.send(txt("bad_picture"), ephemeral=True)
+    body = message.replace("\\n", "\n")
+    sent = await dm(member, title=title or "", body=body, top=top) if title or top else await dm(member, content=body)
+    await i.followup.send(txt("dm_done" if sent else "dm_failed", user=member)[:2000], ephemeral=True)
+    if sent:
+        log = txt("dm_log", user=i.user, target=member, message=body[:1500])
+        await post(i.guild, "log_channel", content=log[:2000], allowed_mentions=NO_PING)
 
 @tree.command(description="Promote a staff member")
 @hr_only
@@ -521,7 +578,7 @@ async def session(i: discord.Interaction, status: str):
     ch = i.guild.get_channel(cfg("session_channel") or 0)
     if not ch:
         return await reply(i, txt("setup_needed"))
-    msg = await ch.send(embed=embed(txt(f"{status}_title"), txt(f"{status}_text")))
+    msg = await send_card(ch, txt(f"{status}_title"), txt(f"{status}_text"), place="session")
     if status == "poll":
         await msg.add_reaction("✅")
     await reply(i, txt("sent"))

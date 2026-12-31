@@ -1,8 +1,8 @@
 """Password-protected web dashboard, served from the bot's own process."""
-import asyncio, hmac, pathlib, re, secrets
+import asyncio, base64, binascii, hmac, os, pathlib, re, secrets
 import discord
 from aiohttp import web
-import settings
+import media, settings
 
 PAGE = pathlib.Path(__file__).with_name("dashboard.html")
 LOGIN = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -104,6 +104,10 @@ async def state(request):
         "maxQuestions": settings.MAX_QUESTIONS,
         "status": data.get("status", ""),
         "disabled": data.get("disabled", []),
+        "images": {slot: data.get("images", {}).get(slot, "") for slot in media.SLOTS},
+        "members": sorted(({"id": str(m.id), "name": f"{m.display_name} (@{m.name})"} for m in guild.members if not m.bot),
+                          key=lambda m: m["name"].lower()),
+        "textChannels": [{"id": str(c.id), "name": c.name} for c in guild.text_channels],
         "commands": [{"name": c.name, "description": c.description}
                      for c in app["bot"].tree.get_commands() if c.name != "setup"],
         "infractions": [{"id": x["id"], "member": name(x["user"]), "type": x["type"], "reason": x["reason"],
@@ -143,10 +147,13 @@ async def save(request):
         need(len(status) <= 128, "Bot status: 128 characters at most.")
         names = {c.name for c in app["bot"].tree.get_commands()} - {"setup"}
         disabled = sorted(names & set(body["disabled"]))
+        images = {slot: str(body["images"].get(slot, "")).strip() for slot in media.SLOTS}
+        need(all(media.valid(app["images"], v) for v in images.values()),
+             "A picture must be an uploaded file or a link starting with https://.")
     except (KeyError, TypeError, ValueError, AttributeError):
         raise Invalid("That request was incomplete. Reload the page and try again.")
     data.update(config=config, text=texts, questions=questions, colors=colors, infraction_types=types,
-                status=status, disabled=disabled)
+                status=status, disabled=disabled, images=images)
     app["save"]()
     await app["apply_status"]()
     return web.json_response({})
@@ -160,19 +167,65 @@ async def panel(request):
     await request.app["send_panel"](channel, body["kind"])
     return web.json_response({})
 
+async def upload(request):
+    try:
+        raw = base64.b64decode((await request.json())["data"], validate=True)
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        raise Invalid("That upload didn't arrive. Try again.")
+    name = media.store(request.app["images"], raw)
+    need(name, "Use a PNG, JPG, GIF or WebP picture under 8 MB.")
+    return web.json_response({"name": name})
+
+async def image(request):
+    name = request.match_info["name"]
+    if not media.NAME.fullmatch(name) or not os.path.isfile(os.path.join(request.app["images"], name)):
+        raise web.HTTPNotFound()
+    return web.FileResponse(os.path.join(request.app["images"], name))
+
+async def send(request):
+    app, body = request.app, await request.json()
+    guild = find_guild(app)
+    need(guild, "The bot isn't in a server yet.")
+    to, style = body.get("to"), body.get("style")
+    need(to in ("channel", "dm") and style in ("text", "embed"), "Choose where and how to send it.")
+    pool = guild.text_channels if to == "channel" else [m for m in guild.members if not m.bot]
+    target = next((x for x in pool if str(x.id) == body.get("target")), None)
+    need(target, "Pick a channel or member first.")
+    message = str(body.get("message", "")).replace("\r\n", "\n").strip()
+    if style == "text":
+        need(1 <= len(message) <= 2000, "A plain message needs 1 to 2000 characters.")
+        card = {"content": message}
+    else:
+        title, color = str(body.get("title", "")).strip(), str(body.get("color", ""))
+        top, bottom = str(body.get("top", "")).strip(), str(body.get("bottom", "")).strip()
+        need(len(title) <= 256 and len(message) <= 3700, "Keep the title under 256 and the text under 3700 characters.")
+        need(title or message or top or bottom, "Write something or add a picture.")
+        need(re.fullmatch("#[0-9a-fA-F]{6}", color), "The color must look like #2B6CB0.")
+        need(media.valid(app["images"], top) and media.valid(app["images"], bottom),
+             "A picture must be an uploaded file or a link starting with https://.")
+        card = {"title": title, "body": message, "accent": int(color[1:], 16), "top": top, "bottom": bottom}
+    if to == "dm":
+        need(await app["dm"](target, **card), "That member doesn't accept direct messages.")
+    elif style == "text":
+        await target.send(message, allowed_mentions=discord.AllowedMentions.none())
+    else:
+        await app["send_card"](target, **card)
+    return web.json_response({})
+
 async def delete_infraction(request):
     data, number = request.app["data"], (await request.json()).get("id")
     data["infractions"] = [x for x in data["infractions"] if x["id"] != number]
     request.app["save"]()
     return web.json_response({})
 
-def create_app(bot, data, save_data, send_panel, apply_status, password):
-    app = web.Application(middlewares=[guard])
+def create_app(bot, data, save_data, send_panel, apply_status, password, images, send_card, dm):
+    app = web.Application(middlewares=[guard], client_max_size=12 * 1024 * 1024)  # pictures arrive as base64
     app.update(bot=bot, data=data, save=save_data, send_panel=send_panel, apply_status=apply_status,
-               password=password, sessions=set(), login_lock=asyncio.Lock())
+               password=password, images=images, send_card=send_card, dm=dm, sessions=set(), login_lock=asyncio.Lock())
     app.add_routes([web.get("/", index), web.get("/login", login_page), web.post("/login", login),
                     web.get("/api/state", state), web.post("/api/save", save), web.post("/api/panel", panel),
-                    web.post("/api/logout", logout), web.post("/api/infractions/delete", delete_infraction)])
+                    web.post("/api/logout", logout), web.post("/api/upload", upload),
+                    web.post("/api/send", send), web.get("/images/{name}", image), web.post("/api/infractions/delete", delete_infraction)])
     return app
 
 async def start(app, port):
