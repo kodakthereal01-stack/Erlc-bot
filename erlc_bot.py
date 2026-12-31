@@ -1,4 +1,4 @@
-"""ERLC Discord-bot.  Kræver: pip install "discord.py>=2.4" python-dotenv aiohttp"""
+"""ERLC Discord-bot.  Kræver: pip install "discord.py>=2.6" python-dotenv aiohttp"""
 import json, os, time, datetime as dt
 import aiohttp, discord
 from discord import app_commands
@@ -294,6 +294,94 @@ async def ticket_panel(i: discord.Interaction):
 async def apply_panel(i: discord.Interaction):
     await i.channel.send(embed=embed("Bliv staff", "Tryk på knappen for at ansøge."), view=ApplyView())
     await reply(i, "Sendt.")
+
+# ---------- Roller ----------
+ACCENT_ADD, ACCENT_REMOVE, ACCENT_CREATE = 0x57F287, 0xED4245, 0x5865F2
+EPHEMERAL_REPLY = False  # gælder succes-svar; fejl ses kun af brugeren selv
+
+def container(title, body, color):
+    view = discord.ui.LayoutView()
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(f"## {title}"),
+        discord.ui.Separator(spacing=discord.SeparatorSpacing.small),
+        discord.ui.TextDisplay(body),
+        accent_color=color))
+    return view
+
+async def respond(i, title, body, color, ephemeral=EPHEMERAL_REPLY):
+    await i.response.send_message(view=container(title, body, color), ephemeral=ephemeral, allowed_mentions=NO_PING)
+
+async def send_log(guild, title, body, color):
+    try:
+        await post(guild, "log_channel", view=container(title, body, color), allowed_mentions=NO_PING)
+    except discord.HTTPException as error:
+        print(repr(error))
+
+def parse_color(text):
+    raw = text.strip().lower()
+    try:
+        if raw.startswith("#"):
+            value = int(raw[1:], 16)
+        else:
+            value = int(raw, 0)
+    except ValueError:
+        return None
+    return value if 0 <= value <= 0xFFFFFF else None
+
+def role_manage_error(i, role):
+    if role.managed:
+        return "Rollen styres af en integration og kan ikke ændres."
+    if role.is_default():
+        return "@everyone kan ikke gives eller fjernes."
+    if role >= i.guild.me.top_role:
+        return "Botten kan ikke håndtere en rolle på højde med eller over sin egen højeste rolle."
+    if i.user.id != i.guild.owner_id and role >= i.user.top_role:
+        return "Du kan ikke håndtere en rolle på højde med eller over din egen højeste rolle."
+    return None
+
+role_group = app_commands.Group(name="role", description="Administrer roller", guild_only=True,
+                                default_permissions=discord.Permissions(manage_roles=True))
+
+async def change_role(i, user, role, adding):
+    failed = "Kunne ikke give rollen" if adding else "Kunne ikke fjerne rollen"
+    if not isinstance(user, discord.Member):
+        return await respond(i, failed, "Brugeren er ikke på serveren.", ACCENT_REMOVE, True)
+    error = role_manage_error(i, role)
+    if not error and (user.get_role(role.id) is not None) == adding:
+        error = "Medlemmet har allerede rollen." if adding else "Medlemmet har ikke rollen."
+    if error:
+        return await respond(i, failed, error, ACCENT_REMOVE, True)
+    action = user.add_roles if adding else user.remove_roles
+    await action(role, reason=f"/role af {i.user}")
+    title = "Rolle givet" if adding else "Rolle fjernet"
+    color = ACCENT_ADD if adding else ACCENT_REMOVE
+    body = f"**Medlem:** {user.mention}\n**Rolle:** {role.mention}\n**Af:** {i.user.mention}"
+    await respond(i, title, body, color)
+    await send_log(i.guild, title, body, color)
+
+@role_group.command(name="add", description="Giv et medlem en rolle")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_add(i: discord.Interaction, user: discord.Member | discord.User, role: discord.Role):
+    await change_role(i, user, role, True)
+
+@role_group.command(name="remove", description="Fjern en rolle fra et medlem")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_remove(i: discord.Interaction, user: discord.Member | discord.User, role: discord.Role):
+    await change_role(i, user, role, False)
+
+@role_group.command(name="create", description="Opret en ny rolle")
+@app_commands.describe(color="Fx #FF0000 eller 0xFF0000")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_create(i: discord.Interaction, name: app_commands.Range[str, 1, 100], color: str | None = None):
+    value = parse_color(color) if color else 0
+    if value is None:
+        return await respond(i, "Kunne ikke oprette rollen", "Ugyldig farve. Brug fx #FF0000.", ACCENT_REMOVE, True)
+    role = await i.guild.create_role(name=name, colour=discord.Colour(value), reason=f"/role af {i.user}")
+    body = f"**Rolle:** {role.mention}\n**Af:** {i.user.mention}"
+    await respond(i, "Rolle oprettet", body, ACCENT_CREATE)
+    await send_log(i.guild, "Rolle oprettet", body, ACCENT_CREATE)
+
+tree.add_command(role_group)
 
 # ---------- ERLC ----------
 @tree.command(description="Session-besked")
