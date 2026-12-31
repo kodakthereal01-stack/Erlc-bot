@@ -18,6 +18,8 @@ main{flex:1;min-width:0;padding:28px 28px 100px;max-width:860px}
 h2{margin:0 0 18px;font-size:22px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
 .card h3{margin:0 0 12px;font-size:15px}
+summary{cursor:pointer;font-weight:600}
+details[open] summary{margin-bottom:14px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
 label{display:block;color:var(--dim);font-size:13px;margin-bottom:5px}
 .field{margin-bottom:12px}
@@ -49,6 +51,7 @@ footer{position:fixed;bottom:18px;right:18px;background:var(--card);border:1px s
 <script>
 const $ = id => document.getElementById(id);
 const PAGES = ["Server setup", "Messages", "Applications", "Commands", "Appearance", "Staff"];
+const open = new Set(["Welcome message"]);
 let data, dirty = false, page = location.hash ? decodeURIComponent(location.hash.slice(1)) : PAGES[0];
 
 // Builds elements with text nodes only, so server names and reasons are never read as HTML.
@@ -93,24 +96,34 @@ const views = {
   "Messages": () => {
     const groups = [...new Set(data.texts.map(t => t.group))];
     return [
-      el("p", {className: "dim", textContent: "In the welcome message, {member}, {server} and {count} are filled in. In the ticket message, {member} is."}),
-      groups.map(group => card(group,
-        data.texts.filter(t => t.group === group).map(t => field(t.label,
-          input(t.value, v => t.value = v, {maxLength: t.max, placeholder: t.default}, t.max > 300 ? "textarea" : "input"))),
-        group === "Ticket panel" ? sender("ticket") : group === "Application panel" ? sender("apply") : []))];
+      el("p", {className: "dim", textContent: "Words in {braces} are filled in by the bot. Empty a field to get the original text back."}),
+      groups.map(group => {
+        const box = el("details", {className: "card", open: open.has(group)},
+          el("summary", {textContent: group}),
+          data.texts.filter(t => t.group === group).map(t => {
+            const words = [...new Set(t.default.match(/\{\w+\}/g))];
+            return field(t.label + (words.length ? " · " + words.join(" ") : ""),
+              input(t.value, v => t.value = v, {maxLength: t.max, placeholder: t.default}, t.max > 300 ? "textarea" : "input"));
+          }),
+          group === "Tickets" ? sender("ticket") : group === "Applications" ? sender("apply") : []);
+        box.ontoggle = () => box.open ? open.add(group) : open.delete(group);
+        return box;
+      })];
   },
 
-  "Applications": () => card("Application form questions (up to 5)",
+  "Applications": () => card(`Application form questions (${data.questions.length} of ${data.maxQuestions})`,
+    el("p", {className: "dim", textContent: "Discord shows 5 questions at a time, so longer forms have a Continue button between steps."}),
     data.questions.map((q, index) => {
       const long = el("input", {type: "checkbox", checked: q.long});
       long.onchange = () => { q.long = long.checked; changed(); };
       return el("div", {className: "line"},
-        el("div", {className: "grow", style: "flex:1"}, input(q.label, v => q.label = v, {maxLength: 45, ariaLabel: "Question " + (index + 1)})),
+        el("span", {className: "dim", textContent: index + 1}),
+        el("div", {style: "flex:1"}, input(q.label, v => q.label = v, {maxLength: 45, ariaLabel: "Question " + (index + 1)})),
         el("label", {className: "row", style: "margin:0"}, long, "Long answer"),
         el("button", {className: "btn plain", textContent: "Remove", disabled: data.questions.length === 1,
           onclick: () => { data.questions.splice(index, 1); changed(); render(); }}));
     }),
-    el("button", {className: "btn plain", textContent: "Add question", disabled: data.questions.length >= 5,
+    el("button", {className: "btn plain", textContent: "Add question", disabled: data.questions.length >= data.maxQuestions,
       onclick: () => { data.questions.push({label: "", long: true}); changed(); render(); }})),
 
   "Commands": () => card("Turn commands on or off", data.commands.map(command => {
@@ -126,10 +139,17 @@ const views = {
   })),
 
   "Appearance": () => card("Bot appearance",
-    field("Embed color", input(data.color, v => data.color = v, {type: "color"})),
+    el("div", {className: "grid"}, data.colors.map(c => field(c.label, input(c.value, v => c.value = v, {type: "color"})))),
     field("Bot status (leave empty for none)", input(data.status, v => data.status = v, {maxLength: 128}))),
 
   "Staff": () => [
+    card("Infraction types",
+      data.types.map((type, index) => el("div", {className: "line"},
+        el("div", {style: "flex:1"}, input(type, v => data.types[index] = v, {maxLength: 50, ariaLabel: "Infraction type " + (index + 1)})),
+        el("button", {className: "btn plain", textContent: "Remove", disabled: data.types.length === 1,
+          onclick: () => { data.types.splice(index, 1); changed(); render(); }}))),
+      el("button", {className: "btn plain", textContent: "Add type", disabled: data.types.length >= 25,
+        onclick: () => { data.types.push(""); changed(); render(); }})),
     card("Infractions", data.infractions.length ? data.infractions.map(x => el("div", {className: "line"},
       el("div", {}, el("div", {textContent: `#${x.id} ${x.type}: ${x.member}`}),
         el("div", {className: "dim", textContent: `${x.reason} (by ${x.by})`})),
@@ -175,7 +195,7 @@ $("save").onclick = async () => {
     await api("/api/save", {
       config: Object.fromEntries(data.server.map(s => [s.key, s.value])),
       texts: Object.fromEntries(data.texts.map(t => [t.key, t.value])),
-      questions: data.questions, color: data.color, status: data.status, disabled: data.disabled});
+      questions: data.questions, colors: Object.fromEntries(data.colors.map(c => [c.key, c.value])), types: data.types, status: data.status, disabled: data.disabled});
     dirty = false;
     note("All changes saved");
   } catch (error) { note(error.message); $("save").disabled = false; }
