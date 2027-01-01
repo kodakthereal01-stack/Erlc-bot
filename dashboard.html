@@ -232,7 +232,8 @@ const views = {
         onclick: () => { data.types.push(""); changed(); render(); }})),
     card("Infractions", data.infractions.length ? data.infractions.map(x => el("div", {className: "line"},
       el("div", {}, el("div", {textContent: `#${x.id} ${x.type}: ${x.member}`}),
-        el("div", {className: "dim", textContent: `${x.reason} (by ${x.by})`})),
+        el("div", {className: "dim", textContent: `${x.reason} (by ${x.by})`}),
+        x.note ? el("div", {className: "dim", textContent: `Note: ${x.note}`}) : []),
       el("button", {className: "btn plain", textContent: "Delete", onclick: async () => {
         if (!confirm(`Delete infraction #${x.id}?`)) return;
         try {
