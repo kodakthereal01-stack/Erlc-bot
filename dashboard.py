@@ -111,6 +111,7 @@ async def state(request):
         "commands": [{"name": c.name, "description": c.description}
                      for c in app["bot"].tree.get_commands() if c.name != "setup"],
         "infractions": [{"id": x["id"], "member": name(x["user"]), "type": x["type"], "reason": x["reason"],
+                         "note": x.get("note", ""),
                          "by": name(x["by"])} for x in reversed(data["infractions"])],
         "shifts": sorted(({"member": name(u), "minutes": data["totals"].get(u, 0), "active": u in data["shifts"]}
                           for u in staff), key=lambda row: -row["minutes"]),

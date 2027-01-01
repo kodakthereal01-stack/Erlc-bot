@@ -66,6 +66,17 @@ def embed(title, body="", accent=None):
     return discord.Embed(title=title[:256], description=body[:4096], color=color() if accent is None else accent,
                          timestamp=discord.utils.utcnow())
 
+def staff_embed(guild, member, title, body, accent, fields):
+    """The layout for promotions and infractions. Empty fields are left out."""
+    e = embed(title, body, accent)
+    icon = guild.icon.url if guild.icon else None
+    e.set_author(name=guild.name, icon_url=icon)
+    e.set_thumbnail(url=member.display_avatar.url)
+    for key, value, inline in fields:
+        if value:
+            e.add_field(name=txt(key), value=value, inline=inline)
+    return e
+
 def card(title="", body="", accent=None, place=None, top="", bottom="", **extra):
     """A boxed message; `place` picks the pictures saved for it in the dashboard."""
     if place:
@@ -382,13 +393,18 @@ async def dm_cmd(i: discord.Interaction, member: discord.Member, message: app_co
         await post(i.guild, "log_channel", content=log[:2000], allowed_mentions=NO_PING)
 
 @tree.command(description="Promote a staff member")
+@app_commands.describe(note="Optional extra message, shown in the announcement")
 @hr_only
-async def promote(i: discord.Interaction, member: discord.Member, new_role: discord.Role, reason: str):
+async def promote(i: discord.Interaction, member: discord.Member, new_role: discord.Role,
+                  reason: app_commands.Range[str, 1, 1000], note: app_commands.Range[str, 1, 1000] | None = None):
     if new_role >= i.user.top_role and i.user.id != i.guild.owner_id:
         return await reply(i, txt("promo_too_high"))
     await member.add_roles(new_role, reason=reason)
     values = dict(member=member.mention, role=new_role.mention, reason=reason, by=i.user.mention)
-    e = embed(txt("promo_title", **values), txt("promo_text", **values), color("promotion"))
+    e = staff_embed(i.guild, member, txt("promo_title", **values), txt("promo_text", **values), color("promotion"),
+                    [("promo_member_label", member.mention, True), ("promo_role_label", new_role.mention, True),
+                     ("promo_by_label", i.user.mention, True), ("reason_label", reason, False),
+                     ("note_label", note, False)])
     await post(i.guild, "promo_channel", content=member.mention, embed=e)
     await reply(i, txt("promo_done"))
 
@@ -397,18 +413,24 @@ async def suggest_types(i: discord.Interaction, current: str):
 
 @tree.command(description="Give a staff member an infraction")
 @app_commands.autocomplete(type=suggest_types)
+@app_commands.describe(note="Optional extra message, shown in the announcement")
 @hr_only
-async def infract(i: discord.Interaction, member: discord.Member, type: str, reason: str):
+async def infract(i: discord.Interaction, member: discord.Member, type: str,
+                  reason: app_commands.Range[str, 1, 1000], note: app_commands.Range[str, 1, 1000] | None = None):
     if not outranks(i.user, member):
         return await reply(i, txt("infract_rank"))
     if type not in infraction_types():
         return await reply(i, txt("infract_bad_type"))
     num = DATA["next_id"]
     DATA["next_id"] += 1
-    DATA["infractions"].append(dict(id=num, user=member.id, type=type, reason=reason, by=i.user.id))
+    DATA["infractions"].append(dict(id=num, user=member.id, type=type, reason=reason, by=i.user.id,
+                                    note=note or ""))
     save()
     values = dict(number=num, type=type, member=member.mention, reason=reason, by=i.user.mention)
-    e = embed(txt("infract_title", **values), txt("infract_text", **values), color("infraction"))
+    e = staff_embed(i.guild, member, txt("infract_title", **values), txt("infract_text", **values), color("infraction"),
+                    [("infract_member_label", member.mention, True), ("infract_type_label", type, True),
+                     ("infract_by_label", i.user.mention, True), ("reason_label", reason, False),
+                     ("note_label", note, False)])
     await post(i.guild, "infract_channel", content=member.mention, embed=e)
     await reply(i, txt("infract_done"))
 
@@ -419,6 +441,7 @@ async def infractions(i: discord.Interaction, member: discord.Member, delete_id:
         DATA["infractions"] = [x for x in DATA["infractions"] if not (x["id"] == delete_id and x["user"] == member.id)]
         save()
     lines = "\n".join(txt("infract_line", number=x["id"], type=x["type"], reason=x["reason"])
+                      + (f"\n> {txt('note_label')}: {x['note']}" if x.get("note") else "")
                       for x in DATA["infractions"] if x["user"] == member.id)
     await reply(i, lines[-1900:] or txt("infract_none"))
 
